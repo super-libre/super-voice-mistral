@@ -28,13 +28,11 @@ use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use wasmtime::component::{Component, Linker, Resource, ResourceTable};
 use wasmtime::{Config, Engine, Store};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxView, WasiView};
-use wasmtime_wasi_http::WasiHttpCtx;
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p2::bindings::http::types::{ErrorCode, Scheme};
-use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
-use wasmtime_wasi_http::p2::types::{HostFutureIncomingResponse, OutgoingRequestConfig};
-use wasmtime_wasi_http::p2::{
-    HttpResult, WasiHttpCtxView, WasiHttpHooks, WasiHttpView, default_send_request,
+use wasmtime_wasi_http::{
+    Error, RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
+    default_send_request,
 };
 
 // Host-side bindings for the realtime world. Only the outgoing `ws` interface is
@@ -151,23 +149,58 @@ struct AllowlistHooks {
     allow_loopback: bool,
 }
 
+/// What [`WasiHttpHooks::send_request`] hands back: the response, plus the
+/// future that drives the connection's I/O after the head arrives.
+type SendRequestFuture = Box<
+    dyn Future<
+            Output = std::result::Result<
+                (
+                    hyper::Response<WasiBody>,
+                    Box<dyn Future<Output = std::result::Result<(), Error>> + Send>,
+                ),
+                Error,
+            >,
+        > + Send,
+>;
+
 impl WasiHttpHooks for AllowlistHooks {
     fn send_request(
         &mut self,
-        request: hyper::Request<HyperOutgoingBody>,
-        config: OutgoingRequestConfig,
-    ) -> HttpResult<HostFutureIncomingResponse> {
+        request: hyper::Request<WasiBody>,
+        options: Option<RequestOptions>,
+        fut: Box<dyn Future<Output = std::result::Result<(), Error>> + Send>,
+    ) -> SendRequestFuture {
+        // Only a `wasi:http` p3 guest reads the response-processing result
+        // `fut` carries; the p2 `outgoing-handler` passes a no-op.
+        drop(fut);
+        // Decided here, before the request is handed off, so a refused request
+        // opens no connection; the guest reads the refusal from the response
+        // future.
+        let verdict = self.check(&request);
+        Box::new(async move {
+            verdict.map_err(|msg| Error::InternalError(Some(msg)))?;
+            let (response, io) = default_send_request(request, options).await?;
+            Ok((
+                response.map(BodyExt::boxed_unsync),
+                Box::new(io) as Box<dyn Future<Output = std::result::Result<(), Error>> + Send>,
+            ))
+        })
+    }
+}
+
+impl AllowlistHooks {
+    /// The allowlist and SSRF verdict on an outbound request.
+    fn check<B>(&self, request: &hyper::Request<B>) -> std::result::Result<(), String> {
         let authority = request.uri().authority().map(|a| a.as_str().to_string());
         let host = request.uri().host().map(str::to_string);
         let allowed = self.allowed_hosts.iter().any(|a| {
             Some(a.as_str()) == authority.as_deref() || Some(a.as_str()) == host.as_deref()
         });
         if !allowed {
-            return Err(ErrorCode::InternalError(Some(format!(
+            return Err(format!(
                 "outbound host not allowed: {}",
                 authority.or(host).unwrap_or_default()
-            )))
-            .into());
+            ));
         }
         if let Some(h) = host.as_deref() {
             let port =
@@ -179,11 +212,9 @@ impl WasiHttpHooks for AllowlistHooks {
                     } else {
                         443
                     });
-            if let Err(msg) = guard_egress_host(h, port, self.allow_loopback) {
-                return Err(ErrorCode::InternalError(Some(msg)).into());
-            }
+            guard_egress_host(h, port, self.allow_loopback)?;
         }
-        Ok(default_send_request(request, config))
+        Ok(())
     }
 }
 
@@ -682,13 +713,8 @@ impl WasmBackend {
 
     fn new_host(&self) -> Host {
         let mut wasi = WasiCtx::builder();
-        wasi.preopened_dir(
-            self.private_tmp.path(),
-            "/tmp",
-            DirPerms::all(),
-            FilePerms::all(),
-        )
-        .expect("preopen the private /tmp");
+        wasi.preopened_dir(self.private_tmp.path(), "/tmp", FsPerms::ReadWrite)
+            .expect("preopen the private /tmp");
         Host {
             table: ResourceTable::new(),
             wasi: wasi.build(),
